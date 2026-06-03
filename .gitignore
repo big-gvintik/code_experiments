@@ -1,0 +1,35 @@
+# Дані (великі файли — не заливаємо в git)
+data/raw/
+data/distorted/
+data/params.npy
+data/compare_test.jpg
+
+# Модель (136 MB — теж не в git)
+checkpoints/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+*.egg-info/
+dist/
+build/
+.eggs/
+
+# Середовище
+.env
+.venv
+venv/
+env/
+.vscode/
+
+# macOS
+.DS_Store
+
+# Jupyter (на всяк випадок)
+.ipynb_checkpoints/
+
+# Результати (графіки генеруються скриптом)
+results/
