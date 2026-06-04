@@ -14,6 +14,7 @@ import pandas as pd
 
 ROOT = Path(__file__).resolve().parent.parent
 PYTHON = sys.executable
+PYTHON_CMD = [PYTHON, "-u"]
 
 MODEL_PRESETS = {
     "resnet18": {
@@ -72,6 +73,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--no-pretrained", action="store_true")
     parser.add_argument("--skip-train", action="store_true",
                         help="Use existing checkpoints in this suite folder and only run evaluation/analysis.")
+    parser.add_argument("--reuse-checkpoint", action="append", default=[],
+                        metavar="MODEL=PATH",
+                        help="Reuse an existing checkpoint for a model and skip training only for that model.")
+    parser.add_argument("--reuse-train-log", action="append", default=[],
+                        metavar="MODEL=PATH",
+                        help="Optional existing train_log.csv to copy into the suite for a reused model.")
+    parser.add_argument("--batch-size-override", action="append", default=[],
+                        metavar="MODEL=N",
+                        help="Override batch size for one model, e.g. efficientnet_b0=8.")
     parser.add_argument("--skip-evaluate", action="store_true")
     parser.add_argument("--skip-advanced", action="store_true")
     parser.add_argument("--keep-going", action="store_true",
@@ -95,6 +105,50 @@ def resolve_models(models: list[str]) -> list[str]:
     return result
 
 
+def parse_model_path_map(values: list[str], arg_name: str) -> dict[str, Path]:
+    result: dict[str, Path] = {}
+    for value in values:
+        if "=" not in value:
+            raise ValueError(f"{arg_name} must use MODEL=PATH format, got: {value}")
+        model, raw_path = value.split("=", 1)
+        model = model.strip()
+        if model not in MODEL_PRESETS:
+            raise ValueError(f"Unknown model in {arg_name}: {model}")
+        path = Path(raw_path.strip())
+        if not path.is_absolute():
+            path = ROOT / path
+        result[model] = path
+    return result
+
+
+def parse_model_int_map(values: list[str], arg_name: str) -> dict[str, int]:
+    result: dict[str, int] = {}
+    for value in values:
+        if "=" not in value:
+            raise ValueError(f"{arg_name} must use MODEL=N format, got: {value}")
+        model, raw_value = value.split("=", 1)
+        model = model.strip()
+        if model not in MODEL_PRESETS:
+            raise ValueError(f"Unknown model in {arg_name}: {model}")
+        parsed = int(raw_value.strip())
+        if parsed <= 0:
+            raise ValueError(f"{arg_name} value must be positive, got: {value}")
+        result[model] = parsed
+    return result
+
+
+def reuse_existing_file(src: Path, dst: Path, label: str, dry_run: bool) -> bool:
+    print(f"[reuse] {label}: {src} -> {dst}")
+    if dry_run:
+        return True
+    if not src.exists():
+        print(f"[WARN] reusable {label} not found: {src}")
+        return False
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src, dst)
+    return True
+
+
 def run_command(cmd: list[str], log_path: Path, dry_run: bool, keep_going: bool) -> bool:
     printable = " ".join(f'"{part}"' if " " in part else part for part in cmd)
     print(f"\n$ {printable}")
@@ -107,13 +161,20 @@ def run_command(cmd: list[str], log_path: Path, dry_run: bool, keep_going: bool)
     with open(log_path, "w", encoding="utf-8") as log_file:
         log_file.write(printable + "\n\n")
         log_file.flush()
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             cmd,
             cwd=ROOT,
-            stdout=log_file,
+            stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
+            bufsize=1,
         )
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            print(line, end="")
+            log_file.write(line)
+            log_file.flush()
+        proc.wait()
         elapsed = time.time() - started
         log_file.write(f"\n[exit_code] {proc.returncode}\n[elapsed_s] {elapsed:.1f}\n")
     if proc.returncode != 0:
@@ -131,10 +192,17 @@ def maybe_device_args(device: str, for_train: bool) -> list[str]:
     return ["--device", device]
 
 
-def train_command(args: argparse.Namespace, model_name: str, ckpt_dir: Path, train_log: Path) -> list[str]:
+def train_command(
+    args: argparse.Namespace,
+    model_name: str,
+    ckpt_dir: Path,
+    train_log: Path,
+    batch_size_overrides: dict[str, int],
+) -> list[str]:
     preset = MODEL_PRESETS[model_name]
+    batch_size = batch_size_overrides.get(model_name, int(preset["batch_size"]))
     cmd = [
-        PYTHON, "scripts/train.py",
+        *PYTHON_CMD, "scripts/train.py",
         "--data-dir", str(Path(args.data_dir)),
         "--ckpt-dir", str(ckpt_dir),
         "--log-path", str(train_log),
@@ -144,7 +212,7 @@ def train_command(args: argparse.Namespace, model_name: str, ckpt_dir: Path, tra
         "--unfreeze-at", str(args.unfreeze_at),
         "--lr", str(args.lr),
         "--img-size", str(args.img_size),
-        "--batch-size", str(preset["batch_size"]),
+        "--batch-size", str(batch_size),
         "--workers", str(args.workers),
         "--hidden-dim", str(preset["hidden_dim"]),
         "--dropout", str(preset["dropout"]),
@@ -162,7 +230,7 @@ def train_command(args: argparse.Namespace, model_name: str, ckpt_dir: Path, tra
 
 def evaluate_command(args: argparse.Namespace, checkpoint: Path, out_dir: Path) -> list[str]:
     return [
-        PYTHON, "scripts/evaluate.py",
+        *PYTHON_CMD, "scripts/evaluate.py",
         "--data-dir", str(Path(args.data_dir)),
         "--checkpoint", str(checkpoint),
         "--results-dir", str(out_dir),
@@ -173,7 +241,7 @@ def evaluate_command(args: argparse.Namespace, checkpoint: Path, out_dir: Path) 
 
 def advanced_command(args: argparse.Namespace, checkpoint: Path, out_dir: Path) -> list[str]:
     return [
-        PYTHON, "scripts/advanced_analysis.py",
+        *PYTHON_CMD, "scripts/advanced_analysis.py",
         "--data-dir", str(Path(args.data_dir)),
         "--checkpoint", str(checkpoint),
         "--results-dir", str(out_dir),
@@ -277,6 +345,9 @@ def write_suite_manifest(args: argparse.Namespace, suite_dir: Path, model_names:
         "skip_train": bool(args.skip_train),
         "skip_evaluate": bool(args.skip_evaluate),
         "skip_advanced": bool(args.skip_advanced),
+        "reuse_checkpoint": list(args.reuse_checkpoint),
+        "reuse_train_log": list(args.reuse_train_log),
+        "batch_size_override": list(args.batch_size_override),
     }
     (suite_dir / "suite_manifest.json").write_text(
         json.dumps(manifest, indent=2, ensure_ascii=False),
@@ -287,6 +358,9 @@ def write_suite_manifest(args: argparse.Namespace, suite_dir: Path, model_names:
 def main() -> None:
     args = parse_args()
     model_names = resolve_models(args.models)
+    reuse_checkpoints = parse_model_path_map(args.reuse_checkpoint, "--reuse-checkpoint")
+    reuse_train_logs = parse_model_path_map(args.reuse_train_log, "--reuse-train-log")
+    batch_size_overrides = parse_model_int_map(args.batch_size_override, "--batch-size-override")
     suite_name = args.suite_name or time.strftime("suite_%Y%m%d_%H%M%S")
     suite_dir = ROOT / "results" / "suites" / suite_name
     suite_dir.mkdir(parents=True, exist_ok=True)
@@ -308,9 +382,20 @@ def main() -> None:
         model_dir.mkdir(parents=True, exist_ok=True)
 
         ok_train = True
-        if not args.skip_train:
+        train_source = "trained"
+        if model_name in reuse_checkpoints:
+            ok_train = reuse_existing_file(reuse_checkpoints[model_name], checkpoint, "checkpoint", args.dry_run)
+            train_source = "reused"
+            if model_name in reuse_train_logs:
+                reuse_existing_file(reuse_train_logs[model_name], train_log, "train_log", args.dry_run)
+            (logs_dir / "train.txt").parent.mkdir(parents=True, exist_ok=True)
+            (logs_dir / "train.txt").write_text(
+                f"Training skipped for {model_name}; reused checkpoint: {reuse_checkpoints[model_name]}\n",
+                encoding="utf-8",
+            )
+        elif not args.skip_train:
             ok_train = run_command(
-                train_command(args, model_name, ckpt_dir, train_log),
+                train_command(args, model_name, ckpt_dir, train_log, batch_size_overrides),
                 logs_dir / "train.txt",
                 args.dry_run,
                 args.keep_going,
@@ -318,6 +403,9 @@ def main() -> None:
         elif not checkpoint.exists():
             print(f"[WARN] skip-train enabled but checkpoint is missing: {checkpoint}")
             ok_train = False
+            train_source = "missing"
+        else:
+            train_source = "existing_suite"
 
         ok_eval = True
         if ok_train and not args.skip_evaluate:
@@ -340,6 +428,7 @@ def main() -> None:
         status_rows.append({
             "model": model_name,
             "train_ok": ok_train,
+            "train_source": train_source,
             "evaluate_ok": ok_eval,
             "advanced_ok": ok_advanced,
             "checkpoint": str(checkpoint),
